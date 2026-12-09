@@ -2,6 +2,7 @@ import io
 import json
 import os
 import re
+import textwrap
 import time
 from urllib.parse import urljoin, urlparse
 
@@ -9,7 +10,7 @@ import requests
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import errors
-from PIL import Image
+from PIL import Image, ImageDraw, ImageFont
 
 # --- Configuration ---
 FB_PAGE_ID = os.environ["FB_PAGE_ID"].strip()
@@ -18,6 +19,7 @@ GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 POSTED_FILE = "posted.json"
 OVERLAY_FILE = "overlay.png"
+FALLBACK_BG_FILE = "fallback_bg.png"
 
 HEADERS = {
     "User-Agent": (
@@ -73,6 +75,26 @@ def is_about_telegrafi(text: str) -> bool:
     return bool(re.search(r"\btelegrafi\w*\b", text, re.IGNORECASE))
 
 
+def get_category_label(source: str) -> str:
+    """Maps a feed name to a clean uppercase category label placed next to LAJME."""
+    s = source.lower()
+    if "sport" in s:
+        return "SPORT"
+    if "rajoni" in s:
+        return "RAJON"
+    if "bota" in s:
+        return "BOTË"
+    if "kosov" in s:
+        return "KOSOVË"
+    if "shqip" in s:
+        return "SHQIPËRI"
+    if "maqedon" in s:
+        return "MAQEDONI"
+    if "ballkan" in s:
+        return "BALLKAN"
+    return "TË FUNDIT"
+
+
 def extract_article_details(url: str, source: str) -> dict | None:
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
@@ -86,13 +108,17 @@ def extract_article_details(url: str, source: str) -> dict | None:
     og_title = soup.find("meta", property="og:title")
     og_desc = soup.find("meta", property="og:description")
     og_image = soup.find("meta", property="og:image")
+    tw_image = soup.find("meta", attrs={"name": "twitter:image"})
 
     title = og_title["content"].strip() if og_title and og_title.get("content") else ""
     if not title and soup.title:
         title = soup.title.get_text(strip=True)
 
-    # Strip trailing site branding like " - Telegrafi" or " | TV21" from og:title before checking content
+    # Strip trailing site branding like " - Telegrafi" or " | TV21"
     clean_title = re.sub(r"\s*[-|]\s*(Telegrafi|TV21).*$", "", title, flags=re.IGNORECASE).strip()
+
+    if not clean_title:
+        return None
 
     summary = og_desc["content"].strip() if og_desc and og_desc.get("content") else ""
     if not summary:
@@ -104,20 +130,57 @@ def extract_article_details(url: str, source: str) -> dict | None:
         print(f"[{source}] Skipping article about Telegrafi: {clean_title}")
         return None
 
-    thumbnail_url = og_image["content"].strip() if og_image and og_image.get("content") else ""
-    if thumbnail_url:
-        thumbnail_url = urljoin(url, thumbnail_url)
+    image_candidates = []
+    for meta_tag in (og_image, tw_image):
+        if meta_tag and meta_tag.get("content"):
+            img_u = urljoin(url, meta_tag["content"].strip())
+            if img_u not in image_candidates:
+                image_candidates.append(img_u)
 
-    if not clean_title or not thumbnail_url:
-        return None
+    for img in soup.select("article img, .wp-post-image, figure img"):
+        src = img.get("src") or img.get("data-src") or img.get("data-lazy-src")
+        if src:
+            img_u = urljoin(url, src.strip())
+            if img_u.startswith("http") and not any(x in img_u.lower() for x in ("logo", "icon", "avatar", ".svg")):
+                if img_u not in image_candidates:
+                    image_candidates.append(img_u)
 
     return {
         "source": source,
         "title": clean_title,
         "summary": summary,
         "url": url,
-        "thumbnail_url": thumbnail_url,
+        "image_candidates": image_candidates,
     }
+
+
+def is_valid_article_url(href: str, exact_skip_urls: set[str], skip_segments: tuple[str, ...]) -> bool:
+    clean_href = href.rstrip("/")
+    if (
+        not href.startswith("http")
+        or clean_href in exact_skip_urls
+        or any(seg in href.lower() for seg in skip_segments)
+    ):
+        return False
+
+    parsed = urlparse(clean_href)
+    domain = parsed.netloc.lower()
+    path = parsed.path.strip("/")
+
+    if not path:
+        return False
+
+    if "tv21.tv" in domain:
+        if path.startswith("category/") or path in ("sq", "mk", "en"):
+            return False
+        return "/" in path or len(path) > 15
+
+    if "telegrafi.com" in domain:
+        parts = [p for p in path.split("/") if p]
+        slug = parts[-1] if parts else ""
+        return len(slug) > 20 and slug.count("-") >= 2
+
+    return False
 
 
 def fetch_latest_articles(posted: set[str]) -> list[dict]:
@@ -127,6 +190,7 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
     skip_segments = (
         "/tag/", "/author/", "/page/", "/video/", "/live/",
         "/kontakt", "/rreth-nesh", "/marketing", "/arkiva",
+        "/epaper", "/horoskopi", "/moti", "/lojera",
         "facebook.com", "instagram.com", "youtube.com",
         "twitter.com", "x.com", "tiktok.com"
     )
@@ -135,6 +199,11 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
         "https://tv21.tv",
         "https://telegrafi.com",
         "https://telegrafi.com/bote",
+        "https://telegrafi.com/sport",
+        "https://telegrafi.com/ekonomi",
+        "https://telegrafi.com/kulture",
+        "https://telegrafi.com/lifestyle",
+        "https://telegrafi.com/teknologji",
     }
 
     for source_name, feed_url in FEEDS:
@@ -150,36 +219,21 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
         soup = BeautifulSoup(resp.text, "html.parser")
         seen_links = []
 
-        for a in soup.find_all("a", href=True):
+        priority_anchors = soup.select("article a[href], h1 a[href], h2 a[href], h3 a[href], h4 a[href], main a[href]")
+        all_anchors = priority_anchors if priority_anchors else soup.find_all("a", href=True)
+
+        for a in all_anchors:
             href = urljoin(feed_url, a["href"].strip()).split("#")[0].split("?")[0]
-            clean_href = href.rstrip("/")
-
-            if (
-                href in seen_links
-                or not href.startswith("http")
-                or clean_href in exact_skip_urls
-                or any(seg in href.lower() for seg in skip_segments)
-            ):
+            if href in seen_links:
                 continue
 
-            parsed = urlparse(clean_href)
-            domain = parsed.netloc.lower()
-            path = parsed.path.strip("/")
-
-            if not path:
-                continue
-
-            if "tv21.tv" in domain:
-                if not path.startswith("category/") and ("/" in path or len(path) > 15):
-                    seen_links.append(href)
-            elif "telegrafi.com" in domain:
-                if len(path) > 20 and "-" in path:
-                    seen_links.append(href)
+            if is_valid_article_url(href, exact_skip_urls, skip_segments):
+                seen_links.append(href)
 
             if len(seen_links) >= 6:
                 break
 
-        print(f"[{source_name}] Candidate links found: {len(seen_links)}")
+        print(f"[{source_name}] Candidate articles found: {len(seen_links)}")
 
         for link in seen_links[:3]:
             if link in posted or link in queued_urls:
@@ -233,11 +287,107 @@ Strict Rules:
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
+def _load_font(font_paths: list[str], size: int) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    for fp in font_paths:
+        if os.path.exists(fp):
+            return ImageFont.truetype(fp, size)
+    return ImageFont.load_default()
+
+
+def _format_two_lines(title: str, max_chars_per_line: int = 44) -> list[str]:
+    """Wraps a headline into at most 2 clean lines."""
+    normalized = " ".join(title.split())
+    wrapped = textwrap.wrap(normalized, width=max_chars_per_line)
+    if not wrapped:
+        return [normalized[:max_chars_per_line]]
+    if len(wrapped) == 1:
+        return wrapped
+    first_line = wrapped[0]
+    second_line = " ".join(wrapped[1:])
+    if len(second_line) > max_chars_per_line:
+        second_line = second_line[: max_chars_per_line - 3].rstrip() + "..."
+    return [first_line, second_line]
+
+
+def generate_fallback_news_card(title: str, source: str) -> io.BytesIO:
+    """Uses the uploaded fallback_bg.png template, places the category next to LAJME,
+    and renders the article title across 2 lines in the middle directly below LAJME."""
+    if os.path.exists(FALLBACK_BG_FILE):
+        img = Image.open(FALLBACK_BG_FILE).convert("RGBA")
+    else:
+        print(f"Warning: {FALLBACK_BG_FILE} not found; creating dark base canvas.")
+        img = Image.new("RGBA", (1280, 720), (18, 20, 26, 255))
+
+    w, h = img.size
+    draw = ImageDraw.Draw(img)
+
+    font_paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-BoldOblique.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "arialbd.ttf",
+    ]
+    bold_paths = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+        "arialbd.ttf",
+    ]
+
+    cat_font_size = max(24, int(h * 0.042))
+    title_font_size = max(32, int(h * 0.058))
+    cat_font = _load_font(font_paths, cat_font_size)
+    title_font = _load_font(bold_paths, title_font_size)
+
+    # Position category label right next to the "LAJME" red banner (around x=23% of width, y=20% of height)
+    category_text = get_category_label(source)
+    cat_x = int(w * 0.235)
+    cat_y = int(h * 0.195)
+
+    # Dark pill behind the category text so it stays crisp over the glowing red line
+    bbox_cat = draw.textbbox((cat_x, cat_y), category_text, font=cat_font)
+    pad_x = int(w * 0.012)
+    pad_y = int(h * 0.008)
+    draw.rounded_rectangle(
+        [bbox_cat[0] - pad_x, bbox_cat[1] - pad_y, bbox_cat[2] + pad_x, bbox_cat[3] + pad_y],
+        radius=8,
+        fill=(15, 16, 22, 220),
+        outline=(225, 30, 38, 255),
+        width=2,
+    )
+    draw.text((cat_x, cat_y), category_text, font=cat_font, fill=(255, 255, 255, 255))
+
+    # Render the article title in 2 lines in the middle directly below "LAJME"
+    lines = _format_two_lines(title, max_chars_per_line=42)
+    line_spacing = int(title_font_size * 1.28)
+    start_x = int(w * 0.075)
+    start_y = int(h * 0.34)
+
+    # Subtle dark backdrop strip behind the 2-line headline for high contrast
+    max_line_w = max(draw.textbbox((0, 0), line, font=title_font)[2] for line in lines)
+    block_h = line_spacing * len(lines) + int(h * 0.03)
+    draw.rounded_rectangle(
+        [start_x - int(w * 0.015), start_y - int(h * 0.015), min(w - int(w * 0.05), start_x + max_line_w + int(w * 0.02)), start_y + block_h],
+        radius=12,
+        fill=(10, 12, 16, 175),
+    )
+
+    for idx, line in enumerate(lines):
+        y_pos = start_y + idx * line_spacing
+        # Drop shadow + crisp white text
+        draw.text((start_x + 2, y_pos + 2), line, font=title_font, fill=(0, 0, 0, 230))
+        draw.text((start_x, y_pos), line, font=title_font, fill=(255, 255, 255, 255))
+
+    output = io.BytesIO()
+    img.convert("RGB").save(output, format="JPEG", quality=95)
+    output.seek(0)
+    return output
+
+
 def apply_brand_overlay(image_bytes: bytes) -> io.BytesIO:
     base_img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
 
     if not os.path.exists(OVERLAY_FILE):
-        print(f"Warning: {OVERLAY_FILE} not found, uploading original thumbnail.")
+        print(f"Warning: {OVERLAY_FILE} not found, uploading without overlay.")
         out = io.BytesIO()
         base_img.convert("RGB").save(out, format="JPEG", quality=92)
         out.seek(0)
@@ -263,12 +413,24 @@ def apply_brand_overlay(image_bytes: bytes) -> io.BytesIO:
     return output
 
 
-def post_photo_to_facebook(image_url: str, caption: str) -> None:
-    img_resp = requests.get(image_url, headers=HEADERS, timeout=20)
-    img_resp.raise_for_status()
+def fetch_or_create_image(article: dict) -> io.BytesIO:
+    """Uses the article's fetched thumbnail + overlay.png if available;
+    otherwise uses fallback_bg.png with category next to LAJME and 2-line title below it."""
+    for img_url in article.get("image_candidates", []):
+        try:
+            img_resp = requests.get(img_url, headers=HEADERS, timeout=20)
+            if img_resp.status_code == 200 and img_resp.content:
+                Image.open(io.BytesIO(img_resp.content)).verify()
+                return apply_brand_overlay(img_resp.content)
+            print(f"[{article['source']}] Image returned status {img_resp.status_code}: {img_url}")
+        except Exception as e:
+            print(f"[{article['source']}] Image download/verify failed ({e}): {img_url}")
 
-    branded_image = apply_brand_overlay(img_resp.content)
+    print(f"[{article['source']}] No valid thumbnail found—generating fallback_bg.png card.")
+    return generate_fallback_news_card(article["title"], article["source"])
 
+
+def post_photo_to_facebook(branded_image: io.BytesIO, caption: str) -> None:
     endpoint = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/photos"
     payload = {
         "caption": caption,
@@ -301,14 +463,14 @@ def main() -> None:
                 source=article["source"],
             )
 
-            # Final safety check before publishing
             if is_about_telegrafi(caption):
                 print(f"Skipped post mentioning Telegrafi in caption: {article['title']}")
                 posted.add(article["url"])
                 save_posted(posted)
                 continue
 
-            post_photo_to_facebook(article["thumbnail_url"], caption)
+            branded_image = fetch_or_create_image(article)
+            post_photo_to_facebook(branded_image, caption)
 
             posted.add(article["url"])
             new_posts += 1
