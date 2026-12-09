@@ -2,7 +2,7 @@ import io
 import json
 import os
 import time
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -62,7 +62,6 @@ def load_posted() -> set[str]:
 
 
 def save_posted(posted: set[str]) -> None:
-    # Keep the latest 1000 URLs so posted.json stays fast and compact
     trimmed = sorted(posted)[-1000:]
     with open(POSTED_FILE, "w", encoding="utf-8") as f:
         json.dump(trimmed, f, ensure_ascii=False, indent=2)
@@ -118,7 +117,6 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
         "twitter.com", "x.com", "tiktok.com"
     )
 
-    # Prevent scraping the category/feed homepages themselves as articles
     exact_skip_urls = {url.rstrip("/") for _, url in FEEDS} | {
         "https://tv21.tv",
         "https://telegrafi.com",
@@ -150,13 +148,17 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
             ):
                 continue
 
-            if "tv21.tv/" in href:
-                path = clean_href.split("tv21.tv/", 1)[1]
-                # Exclude category listing links, keep actual article slugs
+            parsed = urlparse(clean_href)
+            domain = parsed.netloc.lower()
+            path = parsed.path.strip("/")
+
+            if not path:
+                continue
+
+            if "tv21.tv" in domain:
                 if not path.startswith("category/") and ("/" in path or len(path) > 15):
                     seen_links.append(href)
-            elif "telegrafi.com/" in href:
-                path = clean_href.split("telegrafi.com/", 1)[1]
+            elif "telegrafi.com" in domain:
                 if len(path) > 20 and "-" in path:
                     seen_links.append(href)
 
@@ -165,7 +167,6 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
 
         print(f"[{source_name}] Candidate links found: {len(seen_links)}")
 
-        # Check the top 3 newest links per category feed
         for link in seen_links[:3]:
             if link in posted or link in queued_urls:
                 continue
@@ -291,7 +292,6 @@ def main() -> None:
             new_posts += 1
             print(f"Posted [{article['source']}]: {article['title']}")
 
-            # Save after every post so a mid-run error never causes duplicates
             save_posted(posted)
             time.sleep(3)
         except Exception as e:
