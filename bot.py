@@ -8,6 +8,7 @@ import requests
 from bs4 import BeautifulSoup
 from google import genai
 from google.genai import errors
+from PIL import Image
 
 # --- Configuration ---
 FB_PAGE_ID = os.environ["FB_PAGE_ID"].strip()
@@ -15,6 +16,8 @@ FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"].strip()
 GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 POSTED_FILE = "posted.json"
+OVERLAY_FILE = "overlay.png"
+
 HEADERS = {
     "User-Agent": (
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -45,7 +48,6 @@ def load_posted() -> set[str]:
 
 
 def save_posted(posted: set[str]) -> None:
-    # Keep the latest 500 URLs so posted.json stays compact
     trimmed = sorted(posted)[-500:]
     with open(POSTED_FILE, "w", encoding="utf-8") as f:
         json.dump(trimmed, f, ensure_ascii=False, indent=2)
@@ -72,7 +74,7 @@ def extract_article_details(url: str, source: str) -> dict | None:
     summary = og_desc["content"].strip() if og_desc and og_desc.get("content") else ""
     if not summary:
         paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
-        summary = " ".join(p for p in paragraphs if len(p) > 40)[:600]
+        summary = " ".join(p for p in paragraphs if len(p) > 40)[:700]
 
     thumbnail_url = og_image["content"].strip() if og_image and og_image.get("content") else ""
     if thumbnail_url:
@@ -154,20 +156,20 @@ def fetch_latest_articles() -> list[dict]:
     return articles
 
 
-def generate_fb_caption(title: str, summary: str, source: str, url: str) -> str:
+def generate_fb_caption(title: str, summary: str, source: str) -> str:
     prompt = f"""
-Write an engaging, clean Facebook post caption in Albanian for the news page 'VYRO MK'.
+Write a high-engagement Facebook post caption in Albanian for the news page 'INFO ZËRI'.
 
-Source: {source}
 Title: {title}
-Summary: {summary}
-Article URL: {url}
+Details: {summary}
 
-Rules:
-- Summarize the news accurately in 2-3 punchy, journalistic sentences in Albanian.
-- Do not invent facts beyond what is provided.
-- End with a short call to read more followed by the exact Article URL.
-- Add 3-4 relevant Albanian news hashtags at the very bottom.
+Strict Rules:
+1. DO NOT include any links, URLs, or website addresses anywhere in the text.
+2. Start with a bold, attention-grabbing headline line (with 1 relevant news emoji like 🔴, 🚨, or ⚡).
+3. Follow with 2-3 clear, punchy journalistic sentences summarizing the key facts accurately in Albanian. Do not invent facts.
+4. End the text with a short, natural question to encourage readers to comment and share their opinion (e.g., "Si e komentoni këtë vendim?" or "Çfarë mendoni ju?").
+5. On a new line at the very bottom, include these exact hashtags first, followed by 2-3 relevant high-reach hashtags based on the topic (such as #maqedoniaeveriut #shkup #kosova #shqiperia):
+#infozeri #lajme #lajmetefundit
 """.strip()
 
     last_err = None
@@ -179,8 +181,13 @@ Rules:
                     contents=prompt,
                 )
                 if response.text:
+                    # Safety strip in case the model ever outputs a URL
+                    lines = [
+                        line for line in response.text.strip().splitlines()
+                        if "http://" not in line and "https://" not in line
+                    ]
                     print(f"Caption generated using {model_name}")
-                    return response.text.strip()
+                    return "\n".join(lines).strip()
             except (errors.ServerError, errors.APIError) as e:
                 last_err = e
                 print(f"[{model_name}] Attempt {attempt + 1} failed ({e}); retrying...")
@@ -189,9 +196,48 @@ Rules:
     raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
+def apply_brand_overlay(image_bytes: bytes) -> io.BytesIO:
+    base_img = Image.open(io.BytesIO(image_bytes)).convert("RGBA")
+
+    if not os.path.exists(OVERLAY_FILE):
+        print(f"Warning: {OVERLAY_FILE} not found, uploading original thumbnail.")
+        out = io.BytesIO()
+        base_img.convert("RGB").save(out, format="JPEG", quality=92)
+        out.seek(0)
+        return out
+
+    overlay = Image.open(OVERLAY_FILE).convert("RGBA")
+
+    # If the overlay was saved with a solid white background instead of alpha transparency,
+    # make pure/near-white background pixels transparent so the news photo shows through.
+    extrema = overlay.getextrema()
+    if extrema[3][0] == 255:  # Alpha channel is completely opaque everywhere
+        pixels = overlay.getdata()
+        new_pixels = []
+        for r, g, b, a in pixels:
+            if r > 245 and g > 245 and b > 245:
+                new_pixels.append((255, 255, 255, 0))
+            else:
+                new_pixels.append((r, g, b, a))
+        overlay.putdata(new_pixels)
+
+    # Resize overlay to match the exact width & height of the fetched thumbnail
+    overlay_resized = overlay.resize(base_img.size, Image.Resampling.LANCZOS)
+
+    # Composite overlay onto the base thumbnail
+    combined = Image.alpha_composite(base_img, overlay_resized)
+
+    output = io.BytesIO()
+    combined.convert("RGB").save(output, format="JPEG", quality=95)
+    output.seek(0)
+    return output
+
+
 def post_photo_to_facebook(image_url: str, caption: str) -> None:
     img_resp = requests.get(image_url, headers=HEADERS, timeout=20)
     img_resp.raise_for_status()
+
+    branded_image = apply_brand_overlay(img_resp.content)
 
     endpoint = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/photos"
     payload = {
@@ -199,7 +245,7 @@ def post_photo_to_facebook(image_url: str, caption: str) -> None:
         "access_token": FB_PAGE_TOKEN,
     }
     files = {
-        "source": ("thumbnail.jpg", io.BytesIO(img_resp.content), "image/jpeg"),
+        "source": ("post_branded.jpg", branded_image, "image/jpeg"),
     }
 
     fb_resp = requests.post(endpoint, data=payload, files=files, timeout=25)
@@ -226,7 +272,6 @@ def main() -> None:
             title=article["title"],
             summary=article["summary"],
             source=article["source"],
-            url=article["url"],
         )
         post_photo_to_facebook(article["thumbnail_url"], caption)
 
