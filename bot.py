@@ -1,25 +1,35 @@
+import io
 import json
 import os
-import re
+import time
 from urllib.parse import urljoin
 
+import requests
 from bs4 import BeautifulSoup
 from google import genai
-import requests
+from google.genai import errors
 
-SOURCES = [
-    {"name": "TV21", "url": "https://mk.tv21.tv/najnovi-vesti/", "lang": "Macedonian"},
-    {"name": "Telegrafi MK", "url": "https://telegrafi.com/mk/", "lang": "Albanian"},
-]
-
-HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
-}
+# --- Configuration ---
+FB_PAGE_ID = os.environ["FB_PAGE_ID"].strip()
+FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"].strip()
+GEMINI_API_KEY = os.environ["GEMINI_API_KEY"].strip()
 
 POSTED_FILE = "posted.json"
-FB_PAGE_ID = os.environ["FB_PAGE_ID"]
-FB_PAGE_TOKEN = os.environ["FB_PAGE_TOKEN"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    )
+}
+
+# Current free-tier Gemini models ordered from fastest/lowest-load to backup
+MODELS_TO_TRY = [
+    "gemini-3.5-flash-lite",
+    "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-4-hydrogen",
+]
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY)
 
@@ -27,117 +37,184 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY)
 def load_posted() -> set[str]:
     if not os.path.exists(POSTED_FILE):
         return set()
-    with open(POSTED_FILE, "r", encoding="utf-8") as f:
-        return set(json.load(f))
+    try:
+        with open(POSTED_FILE, "r", encoding="utf-8") as f:
+            return set(json.load(f))
+    except (json.JSONDecodeError, OSError):
+        return set()
 
 
-def save_posted(posted_urls: set[str]) -> None:
-    # Keep the most recent 200 URLs so the file stays small
-    recent = list(posted_urls)[-200:]
+def save_posted(posted: set[str]) -> None:
+    # Keep the latest 500 URLs so posted.json stays compact
+    trimmed = sorted(posted)[-500:]
     with open(POSTED_FILE, "w", encoding="utf-8") as f:
-        json.dump(recent, f, indent=2, ensure_ascii=False)
+        json.dump(trimmed, f, ensure_ascii=False, indent=2)
 
 
-def find_latest_article_url(listing_url: str, domain: str) -> str | None:
-    resp = requests.get(listing_url, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
-    soup = BeautifulSoup(resp.text, "html.parser")
+def extract_article_details(url: str, source: str) -> dict | None:
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=20)
+        resp.raise_for_status()
+    except requests.RequestException as e:
+        print(f"[{source}] Failed to fetch article {url}: {e}")
+        return None
 
-    # Look for article links on the listing page; adjust selector if site markup changes
-    for a in soup.select("article a[href], h2 a[href], h3 a[href]"):
-        href = a.get("href", "").strip()
-        full_url = urljoin(listing_url, href)
-        if domain in full_url and full_url.rstrip("/") != listing_url.rstrip("/"):
-            # Skip category/tag/pagination URLs when possible
-            if not re.search(r"/(category|tag|page|author)/", full_url):
-                return full_url
-    return None
-
-
-def scrape_article(article_url: str) -> dict | None:
-    resp = requests.get(article_url, headers=HEADERS, timeout=15)
-    resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
 
     og_title = soup.find("meta", property="og:title")
-    h1 = soup.find("h1")
-    title = (
-        (og_title["content"].strip() if og_title and og_title.get("content") else None)
-        or (h1.get_text(strip=True) if h1 else None)
-    )
-
+    og_desc = soup.find("meta", property="og:description")
     og_image = soup.find("meta", property="og:image")
-    thumbnail_url = og_image["content"].strip() if og_image and og_image.get("content") else None
+
+    title = og_title["content"].strip() if og_title and og_title.get("content") else ""
+    if not title and soup.title:
+        title = soup.title.get_text(strip=True)
+
+    summary = og_desc["content"].strip() if og_desc and og_desc.get("content") else ""
+    if not summary:
+        paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
+        summary = " ".join(p for p in paragraphs if len(p) > 40)[:600]
+
+    thumbnail_url = og_image["content"].strip() if og_image and og_image.get("content") else ""
+    if thumbnail_url:
+        thumbnail_url = urljoin(url, thumbnail_url)
 
     if not title or not thumbnail_url:
         return None
 
     return {
+        "source": source,
         "title": title,
+        "summary": summary,
+        "url": url,
         "thumbnail_url": thumbnail_url,
-        "url": article_url,
     }
 
 
-def generate_fb_caption(title: str, source_name: str, lang: str, article_url: str) -> str:
-    prompt = (
-        f"Rewrite this news headline into a crisp, neutral 2-sentence Facebook post in {lang}. "
-        f"Avoid clickbait and keep facts accurate.\n\n"
-        f"Headline: {title}"
-    )
-    response = ai_client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=prompt,
-    )
-    body = (response.text or title).strip()
-    return f"{body}\n\nSource: {source_name}\n{article_url}"
+def fetch_latest_articles() -> list[dict]:
+    sources = [
+        ("TV21", "https://tv21.tv/"),
+        ("Telegrafi MK", "https://telegrafi.com/maqedoni/"),
+    ]
+    articles = []
+
+    for source_name, base_url in sources:
+        try:
+            resp = requests.get(base_url, headers=HEADERS, timeout=20)
+            resp.raise_for_status()
+        except requests.RequestException as e:
+            print(f"[{source_name}] Failed to fetch homepage: {e}")
+            continue
+
+        soup = BeautifulSoup(resp.text, "html.parser")
+        seen_links = set()
+
+        for a in soup.find_all("a", href=True):
+            href = urljoin(base_url, a["href"].strip())
+            if href in seen_links or not href.startswith("http"):
+                continue
+
+            # Filter for valid article URLs on each domain
+            if source_name == "TV21" and "tv21.tv/" in href and len(href) > 28:
+                seen_links.add(href)
+            elif source_name == "Telegrafi MK" and "telegrafi.com/" in href and len(href) > 35:
+                seen_links.add(href)
+
+            if len(seen_links) >= 5:
+                break
+
+        for link in list(seen_links)[:3]:
+            details = extract_article_details(link, source_name)
+            if details:
+                articles.append(details)
+                break  # Take the latest valid article per source per run
+
+    return articles
+
+
+def generate_fb_caption(title: str, summary: str, source: str, url: str) -> str:
+    prompt = f"""
+Write an engaging, clean Facebook post caption in Albanian for the news page 'VYRO MK'.
+
+Source: {source}
+Title: {title}
+Summary: {summary}
+Article URL: {url}
+
+Rules:
+- Summarize the news accurately in 2-3 punchy, journalistic sentences in Albanian.
+- Do not invent facts beyond what is provided.
+- End with a short call to read more followed by the exact Article URL.
+- Add 3-4 relevant Albanian news hashtags at the very bottom.
+""".strip()
+
+    last_err = None
+    for model_name in MODELS_TO_TRY:
+        for attempt in range(2):
+            try:
+                response = ai_client.models.generate_content(
+                    model=model_name,
+                    contents=prompt,
+                )
+                if response.text:
+                    print(f"Caption generated using {model_name}")
+                    return response.text.strip()
+            except (errors.ServerError, errors.APIError) as e:
+                last_err = e
+                print(f"[{model_name}] Attempt {attempt + 1} failed ({e}); retrying...")
+                time.sleep(5 * (attempt + 1))
+
+    raise RuntimeError(f"All Gemini models failed: {last_err}")
 
 
 def post_photo_to_facebook(image_url: str, caption: str) -> None:
-    # Download the thumbnail and upload bytes directly so Facebook doesn't block hotlinks
-    img_resp = requests.get(image_url, headers=HEADERS, timeout=15)
+    img_resp = requests.get(image_url, headers=HEADERS, timeout=20)
     img_resp.raise_for_status()
 
     endpoint = f"https://graph.facebook.com/v21.0/{FB_PAGE_ID}/photos"
     payload = {
         "caption": caption,
-        "published": "true",
         "access_token": FB_PAGE_TOKEN,
     }
     files = {
-        "source": ("thumbnail.jpg", img_resp.content, "image/jpeg"),
+        "source": ("thumbnail.jpg", io.BytesIO(img_resp.content), "image/jpeg"),
     }
-    fb_resp = requests.post(endpoint, data=payload, files=files, timeout=20)
+
+    fb_resp = requests.post(endpoint, data=payload, files=files, timeout=25)
+    if not fb_resp.ok:
+        print("Facebook API error:", fb_resp.status_code, fb_resp.text)
     fb_resp.raise_for_status()
 
 
 def main() -> None:
     posted = load_posted()
-    updated = False
+    articles = fetch_latest_articles()
 
-    for src in SOURCES:
-        domain = src["url"].split("/")[2]
-        latest_url = find_latest_article_url(src["url"], domain)
-        if not latest_url or latest_url in posted:
-            continue
+    if not articles:
+        print("No articles fetched.")
+        return
 
-        article = scrape_article(latest_url)
-        if not article:
+    new_posts = 0
+    for article in articles:
+        if article["url"] in posted:
+            print(f"Already posted: {article['url']}")
             continue
 
         caption = generate_fb_caption(
             title=article["title"],
-            source_name=src["name"],
-            lang=src["lang"],
-            article_url=article["url"],
+            summary=article["summary"],
+            source=article["source"],
+            url=article["url"],
         )
         post_photo_to_facebook(article["thumbnail_url"], caption)
-        posted.add(latest_url)
-        updated = True
-        print(f"Posted [{src['name']}]: {article['title']}")
 
-    if updated:
+        posted.add(article["url"])
+        new_posts += 1
+        print(f"Posted [{article['source']}]: {article['title']}")
+
+    if new_posts > 0:
         save_posted(posted)
+    else:
+        print("No new articles to post.")
 
 
 if __name__ == "__main__":
