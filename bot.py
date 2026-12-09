@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 import time
 from urllib.parse import urljoin, urlparse
 
@@ -67,6 +68,11 @@ def save_posted(posted: set[str]) -> None:
         json.dump(trimmed, f, ensure_ascii=False, indent=2)
 
 
+def is_about_telegrafi(text: str) -> bool:
+    """Returns True if the title, summary, or caption mentions Telegrafi."""
+    return bool(re.search(r"\btelegrafi\w*\b", text, re.IGNORECASE))
+
+
 def extract_article_details(url: str, source: str) -> dict | None:
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
@@ -85,21 +91,29 @@ def extract_article_details(url: str, source: str) -> dict | None:
     if not title and soup.title:
         title = soup.title.get_text(strip=True)
 
+    # Strip trailing site branding like " - Telegrafi" or " | TV21" from og:title before checking content
+    clean_title = re.sub(r"\s*[-|]\s*(Telegrafi|TV21).*$", "", title, flags=re.IGNORECASE).strip()
+
     summary = og_desc["content"].strip() if og_desc and og_desc.get("content") else ""
     if not summary:
         paragraphs = [p.get_text(" ", strip=True) for p in soup.find_all("p")]
         summary = " ".join(p for p in paragraphs if len(p) > 40)[:700]
 
+    # Skip if the article's actual headline or body is about Telegrafi
+    if is_about_telegrafi(clean_title) or is_about_telegrafi(summary):
+        print(f"[{source}] Skipping article about Telegrafi: {clean_title}")
+        return None
+
     thumbnail_url = og_image["content"].strip() if og_image and og_image.get("content") else ""
     if thumbnail_url:
         thumbnail_url = urljoin(url, thumbnail_url)
 
-    if not title or not thumbnail_url:
+    if not clean_title or not thumbnail_url:
         return None
 
     return {
         "source": source,
-        "title": title,
+        "title": clean_title,
         "summary": summary,
         "url": url,
         "thumbnail_url": thumbnail_url,
@@ -183,16 +197,16 @@ def generate_fb_caption(title: str, summary: str, source: str) -> str:
     prompt = f"""
 Write a high-engagement Facebook post caption in Albanian for the news page 'INFO ZËRI'.
 
-Category/Source: {source}
 Title: {title}
 Details: {summary}
 
 Strict Rules:
 1. DO NOT include any links, URLs, or website addresses anywhere in the text.
-2. Start with a bold, attention-grabbing headline line (with 1 relevant news emoji like 🔴, 🚨, ⚡, or ⚽ for sports).
-3. Follow with 2-3 clear, punchy journalistic sentences summarizing the key facts accurately in Albanian. Do not invent facts.
-4. End the text with a short, natural question to encourage readers to comment and share their opinion (e.g., "Si e komentoni këtë vendim?" or "Çfarë mendoni ju?").
-5. On a new line at the very bottom, include these exact hashtags first, followed by 2-3 relevant high-reach hashtags based on the topic (such as #maqedoniaeveriut #shkup #kosova #shqiperia #sport):
+2. DO NOT mention "Telegrafi" or "TV21" anywhere in the caption.
+3. Start with a bold, attention-grabbing headline line (with 1 relevant news emoji like 🔴, 🚨, ⚡, or ⚽ for sports).
+4. Follow with 2-3 clear, punchy journalistic sentences summarizing the key facts accurately in Albanian. Do not invent facts.
+5. End the text with a short, natural question to encourage readers to comment and share their opinion (e.g., "Si e komentoni këtë vendim?" or "Çfarë mendoni ju?").
+6. On a new line at the very bottom, include these exact hashtags first, followed by 2-3 relevant high-reach hashtags based on the topic (such as #maqedoniaeveriut #shkup #kosova #shqiperia #sport):
 #infozeri #lajme #lajmetefundit
 """.strip()
 
@@ -286,6 +300,14 @@ def main() -> None:
                 summary=article["summary"],
                 source=article["source"],
             )
+
+            # Final safety check before publishing
+            if is_about_telegrafi(caption):
+                print(f"Skipped post mentioning Telegrafi in caption: {article['title']}")
+                posted.add(article["url"])
+                save_posted(posted)
+                continue
+
             post_photo_to_facebook(article["thumbnail_url"], caption)
 
             posted.add(article["url"])
