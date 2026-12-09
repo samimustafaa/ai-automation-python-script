@@ -23,7 +23,7 @@ HEADERS = {
     )
 }
 
-# Current free-tier Gemini models ordered from fastest/lowest-load to backup
+# Current Gemini models ordered from fastest/lowest-load to backup
 MODELS_TO_TRY = [
     "gemini-3.5-flash-lite",
     "gemini-3.8-flash",
@@ -92,37 +92,60 @@ def extract_article_details(url: str, source: str) -> dict | None:
 
 def fetch_latest_articles() -> list[dict]:
     sources = [
-        ("TV21", "https://tv21.tv/"),
-        ("Telegrafi MK", "https://telegrafi.com/maqedoni/"),
+        ("TV21", ["https://tv21.tv/sq/", "https://tv21.tv/"]),
+        ("Telegrafi", ["https://telegrafi.com/lajme/", "https://telegrafi.com/"]),
     ]
     articles = []
 
-    for source_name, base_url in sources:
-        try:
-            resp = requests.get(base_url, headers=HEADERS, timeout=20)
-            resp.raise_for_status()
-        except requests.RequestException as e:
-            print(f"[{source_name}] Failed to fetch homepage: {e}")
+    skip_segments = (
+        "/category/", "/tag/", "/author/", "/page/",
+        "/video/", "/live/", "/kontakt", "/rreth-nesh",
+        "/marketing", "/arkiva", "facebook.com", "instagram.com",
+        "youtube.com", "twitter.com", "x.com", "tiktok.com"
+    )
+
+    for source_name, candidate_urls in sources:
+        soup = None
+        active_base = ""
+
+        for base_url in candidate_urls:
+            try:
+                resp = requests.get(base_url, headers=HEADERS, timeout=20)
+                if resp.status_code == 200:
+                    soup = BeautifulSoup(resp.text, "html.parser")
+                    active_base = base_url
+                    break
+                else:
+                    print(f"[{source_name}] {base_url} returned status {resp.status_code}")
+            except requests.RequestException as e:
+                print(f"[{source_name}] Failed to fetch {base_url}: {e}")
+
+        if not soup:
             continue
 
-        soup = BeautifulSoup(resp.text, "html.parser")
-        seen_links = set()
-
+        seen_links = []
         for a in soup.find_all("a", href=True):
-            href = urljoin(base_url, a["href"].strip())
+            href = urljoin(active_base, a["href"].strip()).split("#")[0].split("?")[0]
             if href in seen_links or not href.startswith("http"):
                 continue
+            if any(seg in href.lower() for seg in skip_segments):
+                continue
 
-            # Filter for valid article URLs on each domain
-            if source_name == "TV21" and "tv21.tv/" in href and len(href) > 28:
-                seen_links.add(href)
-            elif source_name == "Telegrafi MK" and "telegrafi.com/" in href and len(href) > 35:
-                seen_links.add(href)
+            if source_name == "TV21" and "tv21.tv/" in href:
+                path = href.split("tv21.tv/", 1)[1].strip("/")
+                if "/" in path or len(path) > 15:
+                    seen_links.append(href)
+            elif source_name == "Telegrafi" and "telegrafi.com/" in href:
+                path = href.split("telegrafi.com/", 1)[1].strip("/")
+                if len(path) > 20 and "-" in path:
+                    seen_links.append(href)
 
-            if len(seen_links) >= 5:
+            if len(seen_links) >= 8:
                 break
 
-        for link in list(seen_links)[:3]:
+        print(f"[{source_name}] Candidate links found: {len(seen_links)}")
+
+        for link in seen_links[:5]:
             details = extract_article_details(link, source_name)
             if details:
                 articles.append(details)
