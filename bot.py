@@ -95,6 +95,11 @@ def get_category_label(source: str) -> str:
     return "TË FUNDIT"
 
 
+def decode_html(resp: requests.Response) -> str:
+    """Forces UTF-8 decoding so Albanian characters (ë, ç) never turn into Ã«."""
+    return resp.content.decode("utf-8", errors="replace")
+
+
 def extract_article_details(url: str, source: str) -> dict | None:
     try:
         resp = requests.get(url, headers=HEADERS, timeout=20)
@@ -103,7 +108,7 @@ def extract_article_details(url: str, source: str) -> dict | None:
         print(f"[{source}] Failed to fetch article {url}: {e}")
         return None
 
-    soup = BeautifulSoup(resp.text, "html.parser")
+    soup = BeautifulSoup(decode_html(resp), "html.parser")
 
     og_title = soup.find("meta", property="og:title")
     og_desc = soup.find("meta", property="og:description")
@@ -216,7 +221,7 @@ def fetch_latest_articles(posted: set[str]) -> list[dict]:
             print(f"[{source_name}] Failed to fetch {feed_url}: {e}")
             continue
 
-        soup = BeautifulSoup(resp.text, "html.parser")
+        soup = BeautifulSoup(decode_html(resp), "html.parser")
         seen_links = []
 
         priority_anchors = soup.select("article a[href], h1 a[href], h2 a[href], h3 a[href], h4 a[href], main a[href]")
@@ -338,12 +343,10 @@ def generate_fallback_news_card(title: str, source: str) -> io.BytesIO:
     cat_font = _load_font(font_paths, cat_font_size)
     title_font = _load_font(bold_paths, title_font_size)
 
-    # Position category label right next to the "LAJME" red banner (around x=23% of width, y=20% of height)
     category_text = get_category_label(source)
     cat_x = int(w * 0.235)
     cat_y = int(h * 0.195)
 
-    # Dark pill behind the category text so it stays crisp over the glowing red line
     bbox_cat = draw.textbbox((cat_x, cat_y), category_text, font=cat_font)
     pad_x = int(w * 0.012)
     pad_y = int(h * 0.008)
@@ -356,13 +359,11 @@ def generate_fallback_news_card(title: str, source: str) -> io.BytesIO:
     )
     draw.text((cat_x, cat_y), category_text, font=cat_font, fill=(255, 255, 255, 255))
 
-    # Render the article title in 2 lines in the middle directly below "LAJME"
     lines = _format_two_lines(title, max_chars_per_line=42)
     line_spacing = int(title_font_size * 1.28)
     start_x = int(w * 0.075)
     start_y = int(h * 0.34)
 
-    # Subtle dark backdrop strip behind the 2-line headline for high contrast
     max_line_w = max(draw.textbbox((0, 0), line, font=title_font)[2] for line in lines)
     block_h = line_spacing * len(lines) + int(h * 0.03)
     draw.rounded_rectangle(
@@ -373,7 +374,6 @@ def generate_fallback_news_card(title: str, source: str) -> io.BytesIO:
 
     for idx, line in enumerate(lines):
         y_pos = start_y + idx * line_spacing
-        # Drop shadow + crisp white text
         draw.text((start_x + 2, y_pos + 2), line, font=title_font, fill=(0, 0, 0, 230))
         draw.text((start_x, y_pos), line, font=title_font, fill=(255, 255, 255, 255))
 
